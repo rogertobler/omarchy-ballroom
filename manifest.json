@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "rogertobler.ballroom",
   "name": "Ballroom",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "Roger Tobler",
   "license": "MIT",
   "description": "The sound of your machine in one place: every output and input, volume per app and per device, an equalizer per device, radio, SoundCloud and DI.FM in the panel, Bluetooth codecs, and a live spectrum.",
@@ -27,6 +27,7 @@
       "sections": "",
       "soundcloudUser": "",
       "soundcloudCookies": "",
+      "stageLead": 0,
       "spectrumBars": 8,
       "spectrumColor": "Mono",
       "refreshIntervalSec": 5
@@ -92,6 +93,16 @@
         "defaultValue": "",
         "optionsFrom": "browsers",
         "placeholder": "found by itself"
+      },
+      {
+        "key": "stageLead",
+        "type": "integer",
+        "label": "Lead for live streams (seconds)",
+        "min": 0,
+        "max": 30,
+        "step": 1,
+        "defaultValue": 0,
+        "description": "How many seconds of a stream Ballroom collects before it starts playing (SoundCloud excepted). With a lead, a drop of the connection, such as a VPN switching servers, passes without a gap as long as the lead lasts. The cost: each station starts that much later and plays that far behind live. 0 starts at once; a dropped stream still reconnects, with a short gap. Below 9 seconds a connection that goes silent is not covered; 12 is a good start for a VPN."
       },
       {
         "key": "spectrumBars",

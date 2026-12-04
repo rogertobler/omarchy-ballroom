@@ -468,6 +468,8 @@ var SETTING_GROUPS = [
   // The two sources that need something set up belong together: a name and a browser for SoundCloud, a listen
   // key for DI.FM. The key is no widget setting (it is a secret), so it rides along as an extra in this group.
   { title: "Library sources", keys: ["soundcloudUser", "soundcloudCookies"], extra: "dikey" },
+  // How the stage plays what the sources give, apart from where it comes from.
+  { title: "Live streams", keys: ["stageLead"] },
 ]
 function settingGroups(schema) {
   var byKey = {}, list = schema instanceof Array ? schema : []
@@ -676,14 +678,24 @@ function stageLine(st) {
   if (!st) return ""
   if (!st.available) return "needs mpv"
   if (!st.running) return "off"
-  if (st.state === "playing") return st.buffering ? "buffering" : "on air"
+  if (st.state === "playing") return "on air"
   if (st.state === "loading") return "tuning in"
+  // Collecting the lead before the start, or waiting for data after a drop: how much is there says how far.
+  if (st.state === "buffering") return "buffering" + (typeof st.lead === "number" && st.lead > 0 ? " " + Math.floor(st.lead) + " s" : "")
+  if (st.state === "ended") return "stream ended"
   return String(st.state || "")
+}
+
+// A hint under the stage's row when a live stream ran dry after it had played and no lead is set: the setting
+// that would have bridged it. Shown only to whom it happens.
+function stageLeadHint(st, lead) {
+  if (!st || !st.live || !st.stalled) return ""
+  return Number(lead) > 0 ? "" : "a lead of about 12 s in the settings bridges drops like this"
 }
 
 // Whether the stage is under way: a pause is what it offers then, a play otherwise.
 function stagePlaying(st) {
-  return !!st && (st.state === "playing" || st.state === "loading")
+  return !!st && (st.state === "playing" || st.state === "loading" || st.state === "buffering")
 }
 
 // The players that report over MPRIS, the browser or a music player, as plain rows. playerctld is left out: it
@@ -722,7 +734,7 @@ function stageLabel(st) {
 function nowPlaying(st, players) {
   var out = []
   if (st && st.running && String(st.title || "") !== "" && stagePlaying(st))
-    out.push((st.state === "loading" ? "tuning in " : "") + stageLabel(st))
+    out.push((st.state === "loading" ? "tuning in " : st.state === "buffering" ? "buffering " : "") + stageLabel(st))
   var list = mediaPlayers(players)
   for (var i = 0; i < list.length; i++) if (list[i].playing) out.push(mediaLabel(list[i]))
   return out
@@ -739,8 +751,11 @@ function barMedia(st, players, held) {
   for (var h = 0; held && h < held.length; h++) keep.push(String(held[h]))
   var loaded = !!st && !!st.running && String(st.title || "") !== ""
   var stageOn = loaded && stagePlaying(st)
-  var stageHeld = loaded && st.state === "paused"
-  var stageName = loaded ? stageLabel(st) : ""
+  // A live stream that ended by itself is held like a paused one: the button offers to play it again, so it does
+  // not vanish while the panel is closed and nobody sees why the sound stopped.
+  var stageHeld = loaded && (st.state === "paused" || st.state === "ended")
+  // The tooltip lists it under what waits, and says that the stream ended rather than that someone paused it.
+  var stageName = loaded ? stageLabel(st) + (st.state === "ended" ? " (stream ended)" : "") : ""
   var playing = [], waiting = []
   for (var i = 0; i < list.length; i++) {
     var p = list[i]
@@ -897,4 +912,42 @@ function libraryLine(st, source) {
 
 function searchHint(source) {
   return "Search " + (SOURCE_NAMES[source] || source)
+}
+
+// How many bytes a text takes in UTF-8. A character that head cut in half arrives as a replacement character of
+// three bytes, so a paste cut at pasteCap + 1 bytes always counts as more than pasteCap.
+function utf8Length(t) {
+  var s = String(t || ""), n = 0
+  for (var i = 0; i < s.length; i++) {
+    var c = s.charCodeAt(i)
+    if (c < 0x80) n += 1
+    else if (c < 0x800) n += 2
+    else if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) { n += 4; i++ }
+    else n += 3
+  }
+  return n
+}
+
+// The longest text a paste makes of a field. A listen key, a name, a path to an AutoEQ file or a search all fit
+// well below it.
+var FIELD_LIMIT = 1024
+
+// What a paste puts into a field (Service.qml reads it under a deadline and a cap): one line, with line and
+// paragraph breaks and tabs as spaces, other control characters and the marks that turn the direction of text
+// left out, cut to what the field still has room for, never between the two halves of a character. Returns the new
+// text, where the cursor goes, and what was inserted.
+function pasteInto(text, selStart, selEnd, pasted, maxLength) {
+  var cur = String(text || "")
+  var limit = Number(maxLength) > 0 ? Math.floor(Number(maxLength)) : FIELD_LIMIT
+  var a = Math.max(0, Math.min(cur.length, Math.min(Number(selStart) || 0, Number(selEnd) || 0)))
+  var b = Math.max(0, Math.min(cur.length, Math.max(Number(selStart) || 0, Number(selEnd) || 0)))
+  var room = Math.max(0, limit - (cur.length - (b - a)))
+  var clean = String(pasted || "").replace(/\r\n|[\r\n\t\u0085\u2028\u2029]/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "")
+  if (clean.length > room) {
+    clean = clean.slice(0, room)
+    var last = clean.length > 0 ? clean.charCodeAt(clean.length - 1) : 0
+    if (last >= 0xD800 && last <= 0xDBFF) clean = clean.slice(0, -1)
+  }
+  return { text: cur.slice(0, a) + clean + cur.slice(b), cursor: a + clean.length, inserted: clean }
 }

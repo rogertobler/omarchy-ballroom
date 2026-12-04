@@ -173,6 +173,34 @@ only ever gets a direct address. `mpv-mpris` is not loaded, because without a se
 
 A live stream is not paused but stopped and remembered. mpv would keep buffering, and the sound after the pause
 would lag behind the station by the length of the pause. Playing it again tunes in live. A track pauses in place.
+The lead below is the one exception: a lag the user chose, of a fixed length, not one that grows with each pause.
+
+A dropped connection does not end a stream. Without help mpv ends the file the moment its connection breaks, and
+nothing loads it again. So every address but a SoundCloud track is loaded with ffmpeg's reconnect options for that
+file only (`reconnect`, `reconnect_streamed`, `reconnect_on_network_error`, and a network timeout of 7 seconds): the
+stream reconnects after a reset, after the server closed, and after 7 seconds without data, which is what a VPN
+switch leaves behind. The reconnect happens inside the same file, so the stream in the graph stays the same node,
+with its level, route and title; nothing is loaded again and nothing can come back louder. `reconnect_at_eof` is
+never set: on a finite resource, a `.m3u` or `.pls` list or an HLS playlist, ffmpeg asks again the moment the list
+ends, about a thousand times a second, and the station never plays. A `.m3u` or `.pls` address is a list that mpv
+replaces by the stream it names, and that entry gets none of the file's options; so `play` loads the list's first
+stream again as an address of its own, with the options. A 403 is not asked again, so a listen key that is no longer valid ends the stream at once, and a station
+whose server refuses is given up on after about 90 seconds and 20 requests. A server that answers and closes at once
+makes ffmpeg reconnect about 150 times a second for ever, and its retry limits start over after each connection that
+worked; a guard of a few lines, loaded into mpv over the socket, ends such a stream when more than 15 reconnects come
+within 10 seconds. Without the guard (an mpv without Lua) no stream gets the reconnect options at all.
+
+The lead (`stageLead`) is mpv's `cache-pause-initial` and `cache-pause-wait` for the same file: the start waits until
+that many seconds are buffered, and a drop the lead outlasts passes unheard. What a drop used up is collected again
+only after the lead ran out once. Its default is 0, because it delays every start and most listeners do not need it;
+a station's burst at connect gives some lead for free. `ballroom play` does not wait for the lead: it returns as soon
+as data arrives, and the row says how much is buffered.
+
+`play` decides once, when the stream opens, whether it is live (a station, or an address that names a station or has
+no size) and marks it as opened. A stop, a pause of a live stream, a scene that stops the stage and a new listen key
+leave a mark and count a stop before mpv is told, all under one short lock: a play that is still opening reports a
+stop rather than a failure, a play that is still looking up its stream does not load it, and only a live stream that
+opened and went idle without the mark is reported as ended.
 
 Talking to the radio directory and to DI.FM happens inside the command, not through a separate tool: only https,
 no redirects (a redirect could carry the key elsewhere), and an answer larger than a limit is refused, not cut,
@@ -204,6 +232,16 @@ Every process the widget starts gets a cleared environment with a short list of 
 deadline and a limit on its output. A variable exported in the session must not change what Ballroom reads or
 where a key goes, and a file placed in `~/.local/bin` must not replace `wpctl` for every panel call. The command
 fixes its own `PATH` for the same reason.
+
+A paste into a field of the panel follows the same rule. Qt's own paste reads the selection inside the shell and
+waits for it with no deadline and no limit, so a program that offers the clipboard slowly or without end would
+hold the bar and every panel. Each field takes the paste keys and the middle button and hands them to `wl-paste`
+in a process of its own, stopped after two seconds and killed one second later. `head` passes on at most 4097
+bytes, so no more ever reaches the shell, and a paste of more than 4096 bytes is dropped whole, without a word. A
+paste still on its way when the field loses the focus is dropped too. What arrives becomes one line, with line
+breaks as spaces and control characters left out, and is cut where the field would pass 1024 characters. The menu
+on the right button is taken away, because its Paste would be Qt's own. The number fields of the settings page
+are not typed into: their ranges are small, and the arrows step them.
 
 The settings page is built from the schema in `manifest.json`, and the command checks a value against the same
 schema before it hands it to the shell. The command keeps the same bounds in its own table, which has to be kept

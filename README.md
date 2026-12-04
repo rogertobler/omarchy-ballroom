@@ -214,6 +214,15 @@ something plays. Its sound is a stream called Ballroom like any other: its level
 apply to it. A live stream is stopped for a pause and tuned in again live, rather than falling behind the station
 by the length of the pause.
 
+A live stream whose connection drops, because a VPN switches servers or the Wi-Fi roams, reconnects by itself
+instead of stopping. It notices a connection that went silent after 7 seconds, so a VPN switch leaves a gap of
+about 8 seconds. The setting **Lead for live streams** closes it: with a lead of 12 seconds, a station starts only
+once 12 seconds are buffered, and a VPN switch passes unheard. It costs a later start and that many seconds behind
+live, and below 9 seconds it cannot cover a connection that goes silent. A second drop soon after the first can
+still be heard, since the lead is collected again only once it ran out. A station that stays gone is given up on
+after about a minute and a half; the pause button in the bar then offers to play it again, and its tooltip says
+the stream ended.
+
 ### The DI.FM listen key
 
 ```sh
@@ -242,7 +251,8 @@ configuration fragments in front of the output, and the optional tools, and says
 
 All settings are on the panel's settings page, behind the cog or `s`: the name the panel shows, the pause button
 in the bar, the spectrum and its bars and colour, the spectrum and level bars of the inputs, which sections the
-panel shows and in which order, the SoundCloud name and browser, and the status interval. The page is built from
+panel shows and in which order, the SoundCloud name and browser, the lead for live streams, and the status
+interval. The page is built from
 the plugin's manifest, so it shows the same rows with the same bounds as the command checks. The values live on
 Ballroom's entry in `~/.config/omarchy/shell.json`, where the shell keeps every widget's settings.
 

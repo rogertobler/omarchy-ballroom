@@ -99,8 +99,10 @@ Item {
   // A command under a deadline: timeout ends it after `seconds`, and kills it five seconds later if it lingers.
   function withDeadline(seconds, args) { return ["/usr/bin/timeout", "-k", "5", String(seconds), bin].concat(args) }
 
-  // collect(buffer, chunk, process): keep up to outputCap characters; past that, stop the process and mark the
-  // buffer as overflowed. Output already read when the kill lands still arrives, so the cap holds here.
+  // collect(buffer, chunk, process, cap): keep up to cap characters, outputCap when none is given; past that, stop
+  // the process and mark the buffer as overflowed. Output already read when the stop lands still arrives, so the cap
+  // holds here. The stop is SIGTERM to timeout, which passes it on to the tool it runs and kills that one after its
+  // grace period; a SIGKILL would end timeout alone and leave the tool running.
   readonly property int outputCap: 262144
   property var _overflow: ({})
   property string _stateText: ""
@@ -108,11 +110,11 @@ Item {
   property string _stageText: ""
   property string _searchText: ""
   property string _ctlText: ""
-  function collect(name, chunk, proc) {
+  function collect(name, chunk, proc, cap) {
     if (_overflow[name]) return
-    if (root[name].length + chunk.length > outputCap) {
+    if (root[name].length + chunk.length > (cap || outputCap)) {
       _overflow[name] = true
-      proc.signal(9)
+      proc.signal(15)
       return
     }
     root[name] += chunk
@@ -227,7 +229,8 @@ Item {
   function savePreset(name) { var n = String(name || "").trim(); return n ? run(["eq", "preset", "save", n]) : false }
   function removePreset(name) { var n = String(name || "").trim(); return n ? run(["eq", "preset", "rm", n]) : false }
   function importPreset(path) { var v = String(path || "").trim(); return v ? run(["eq", "import", v]) : false }
-  // The stage. Playing waits until mpv plays (streams take seconds) and may resolve a page first, so it has a
+  // The stage. Playing waits until the stream's data arrives (up to 15 s, a station that does not answer is
+  // tried for about 11) and may resolve a page first, so it has a
   // process of its own and never holds up a mute or a volume. A search too. Pause, stop, next and the favorites
   // run in a third one: they answer within milliseconds, and a stop must never wait behind a stream that is
   // still loading.
@@ -367,6 +370,40 @@ Item {
     searchProc.running = true
     return true
   }
+  // Paste into a field of the panel. Qt's own paste reads the selection inside the shell and waits for it with no
+  // deadline and no limit, so a clipboard owner that sends slowly or without end would hold the bar and every
+  // panel. Here wl-paste reads it in a process of its own: head passes on at most one byte more than pasteCap, so
+  // no more than that ever reaches the shell, and timeout stops the group after two seconds and kills it one second
+  // later; the shell in between outlives the stop, so timeout is still there to kill a reader that ignored it. A
+  // paste of more than pasteCap bytes is dropped whole rather than cut. The field gets the text only if it
+  // kept the focus all along: it lets go of its request when it loses the focus. One paste at a time.
+  readonly property int pasteCap: 4096
+  property var _pasteField: null
+  property string _pasteText: ""
+  function paste(field, primary) {
+    if (!field || pasteProc.running) return false
+    _pasteField = field
+    pasteProc.command = ["/usr/bin/timeout", "-k", "1", "2", "/usr/bin/sh", "-c",
+      "trap : TERM; /usr/bin/wl-paste --no-newline --type text $1 | /usr/bin/head -c $2", "sh", primary ? "--primary" : "", String(pasteCap + 1)]
+    pasteProc.running = true
+    return true
+  }
+  function cancelPaste(field) { if (_pasteField === field) _pasteField = null }
+  Process {
+    id: pasteProc
+    clearEnvironment: true
+    environment: root.processEnv({})
+    stdout: SplitParser { splitMarker: ""; onRead: function (chunk) { root.collect("_pasteText", chunk, pasteProc, root.pasteCap + 1) } }
+    onStarted: root.begin("_pasteText")
+    onExited: function (exitCode) {
+      var text = root._pasteText
+      var field = root._pasteField, over = !!root._overflow["_pasteText"] || Model.utf8Length(text) > root.pasteCap
+      root._pasteField = null
+      root._pasteText = ""
+      if (exitCode === 0 && !over && field && field.activeFocus) field.takePaste(text)
+    }
+  }
+
   // The DI.FM listen key is written to the command's stdin, never given as an argument; the command checks it
   // with DI.FM before it keeps it, and the panel shows the answer in the stage line.
   property string _pendingKey: ""

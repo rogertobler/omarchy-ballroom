@@ -7,6 +7,23 @@ The version in `manifest.json` is the single source of truth. The `VERSION` cons
 which `ballroom --version` prints, is kept equal to it. Every release is one commit on `main`, tagged `vX.Y.Z`.
 Between releases `main` stands still, because the Omarchy marketplace pins a listing to an exact commit.
 
+## [0.3.0] 2026-12-04
+
+### Added
+
+- **Lead for live streams**, a new setting. With a lead of about 12 seconds, radio and DI.FM keep playing when the
+  connection drops for a moment, for example when a VPN switches servers. Off by default.
+
+### Fixed
+
+- A radio or DI.FM stream no longer stops when the connection drops. It reconnects by itself.
+- Changing the DI.FM listen key stops a stream that still plays with the old one.
+- Pasting into a field of the panel, with the keys or the middle button, no longer reads the clipboard inside the
+  shell. It goes through `wl-paste` with a two second deadline and a size limit, so a clipboard that answers slowly
+  or never stops cannot stall the bar. A paste becomes one line, with line breaks as spaces; one of more than 4096
+  bytes is left out. The right-click menu on the fields is gone, and the number fields of the settings page
+  step with the arrows and are no longer typed into.
+
 ## [0.2.0] 2026-11-20
 
 ### Changed
@@ -122,6 +139,7 @@ The first release.
 - `install.sh` does not replace a command or unit of the same name that belongs to another program, and the
   uninstaller does not remove one.
 
+[0.3.0]: https://github.com/rogertobler/omarchy-ballroom/releases/tag/v0.3.0
 [0.2.0]: https://github.com/rogertobler/omarchy-ballroom/releases/tag/v0.2.0
 [0.1.2]: https://github.com/rogertobler/omarchy-ballroom/releases/tag/v0.1.2
 [0.1.1]: https://github.com/rogertobler/omarchy-ballroom/releases/tag/v0.1.1

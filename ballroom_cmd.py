@@ -52,7 +52,7 @@ import posixpath
 import functools
 import unicodedata
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 
 # ---------------------------------------------------------------- javascript values
@@ -3153,6 +3153,25 @@ def eqNow(args):
 # pause would lag behind the station by the length of the pause (measured: 4 s of pause, 4 s of lag). Playing it
 # again tunes in live. A track (SoundCloud) pauses in place.
 #
+# A dropped connection does not end a stream. Without help mpv ends the file the moment the connection breaks
+# (a VPN switching servers, a Wi-Fi roam), and nothing loads it again. So every address but a SoundCloud track
+# gets ffmpeg's reconnect options for its own file: it reconnects after a reset, after the server closed, and
+# after STAGE_NET_TIMEOUT seconds without data (a connection that went silent, which is what a VPN switch leaves).
+# reconnect_at_eof is never set: on a finite resource, a .m3u or .pls list or an HLS playlist, it makes ffmpeg ask
+# again the moment the list ends, about a thousand times a second, and the station never plays (measured).
+# Without it, a live stream still reconnects at its end. A server that answers 403 (a listen key that is no
+# longer valid) is not asked again. A station whose server refuses is given up on after about 90 s and 20
+# requests (measured); a network that swallows connections takes longer. The stage then says the stream ended.
+# A station that does not answer when it starts is tried for about 11 s (5 tries, measured) before play fails.
+# The timeout is 7 s, not 5: a station whose first byte takes longer than the timeout never plays, since every
+# try times out; stations answered within 1 s, and 7 s leaves room for a slow VPN.
+# Reconnecting alone leaves a gap of about the timeout and the reconnect (8 s measured). A lead closes it: with
+# the setting stageLead at L seconds, mpv starts only once L seconds are buffered, and a drop that the lead outlasts
+# passes unheard. What a drop used up is not collected again until the lead ran out once, so a second drop soon
+# after can be heard. It costs a later start and L seconds behind live. Many stations
+# send a burst at connect (one sent 17 s within 2 s, DI.FM sends about 3 s), so on those the lead costs little.
+# Its default is 0: a gap for those who need the lead, no wait for everybody else.
+#
 # Every address goes to mpv over the socket, never as a process argument: /proc shows arguments to every local
 # user, and a DI.FM address carries the listen key. DI.FM and its sister stations (the AudioAddict network) have
 # no free streams any more; with a premium listen key the premium playlist of a channel names its stream, and
@@ -3168,6 +3187,171 @@ STAGE_UNIT = "ballroom-stage.service"
 STAGE_NODE = "Ballroom"
 STAGE_SOCK = pjoin(RUNTIME, "mpv.sock")
 STAGE_UA = f"ballroom/{VERSION} (Omarchy plugin)"
+STAGE_RECONNECT = "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=7"
+STAGE_NET_TIMEOUT = 7
+STAGE_LEAD_MAX = 30
+
+
+# The lead from the widget's settings, in whole seconds within 0 to STAGE_LEAD_MAX. shell.json is written by the
+# shell and by hand, so whatever stands there is checked here.
+def stageLead():
+    v = widgetValues().get("stageLead")
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v:
+        return 0
+    return int(max(0, min(STAGE_LEAD_MAX, v)))
+
+
+# A server that answers and closes at once makes ffmpeg reconnect without pause, about 150 times a second, for
+# ever (measured); its retry limits start over after every connection that worked. So mpv gets a guard: it counts
+# ffmpeg's "Will reconnect" warnings and ends the stream when more than 15 come within 10 s. A real drop, a VPN
+# switch or a station that restarts, reconnects a few times at most. The guard is loaded over the socket into the
+# running mpv, once per mpv, from a file in the runtime directory; it marks itself in user-data.
+STAGE_GUARD = """-- Ballroom: ends a stream whose server closes every connection at once.
+local times = {}
+mp.register_event("start-file", function() times = {} end)
+mp.enable_messages("warn")
+mp.register_event("log-message", function(e)
+  if e.prefix ~= "ffmpeg" or string.sub(e.text or "", 1, 20) ~= "http: Will reconnect" then return end
+  local now = mp.get_time()
+  times[#times + 1] = now
+  while times[1] and times[1] < now - 10 do table.remove(times, 1) end
+  if #times > 15 then
+    times = {}
+    mp.msg.warn("ballroom: the server closes every connection at once; stream stopped")
+    mp.commandv("stop")
+  end
+end)
+mp.set_property_native("user-data/ballroom/guard", true)
+"""
+
+
+# True once the guard runs in this mpv. Without it the reconnect options are not given (stageOptions): a stream
+# then ends at a drop as before 0.3.0, rather than a broken server being asked without end.
+def ensureGuard():
+    if BENCH and ENV.get("BALLROOM_BENCH_NO_GUARD") == "1":
+        return True
+    if BENCH and ENV.get("BALLROOM_BENCH_GUARD_FAILS") == "1":
+        return False
+    try:
+        if mpvGet(["user-data/ballroom/guard"])["user-data/ballroom/guard"] is True:
+            return True
+        path = pjoin(RUNTIME, "stage-guard.lua")
+        writeRuntime("stage-guard.lua", STAGE_GUARD)
+        mpvCmd(["load-script", path])
+        until = now_ms() + 2000
+        while now_ms() < until:
+            if mpvGet(["user-data/ballroom/guard"])["user-data/ballroom/guard"] is True:
+                return True
+            sleep_ms(50)
+    except Fail:
+        pass
+    return False
+
+
+# mpv's own values of the options below, for a SoundCloud track after a station.
+# The options mpv gets with an address. A SoundCloud track is a file with a length and keeps mpv's own handling.
+def stageOptions(item, guarded=True):
+    options = {"force-media-title": cut(clean(S(item.get("title", UNDEF))), 120) or "Stage"}
+    if item.get("kind") == "soundcloud" or not guarded or (BENCH and ENV.get("BALLROOM_BENCH_NO_RECONNECT") == "1"):
+        return options
+    options["stream-lavf-o"] = STAGE_RECONNECT
+    options["network-timeout"] = str(STAGE_NET_TIMEOUT)
+    lead = stageLead()
+    if lead > 0:
+        options["cache-pause-initial"] = "yes"
+        options["cache-pause-wait"] = str(lead)
+    return options
+
+
+# Every change of stage-now.json and of the stop count happens under this lock, held for moments only: a stop
+# and a play that runs at the same time would otherwise each write their older copy over the other's. The
+# settings lock is never taken inside it.
+def withNowLock(f):
+    ensureDir(RUNTIME)
+    fd = os.open(pjoin(RUNTIME, "now-lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        # Longer than the longest mpv call made under it (a load, 3 s, or a stop, 2.5 s).
+        until = now_ms() + 8000
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                pass
+            if now_ms() > until:
+                raise Fail("another ballroom is busy with the stage; try again", EXIT.failed)
+            sleep_ms(10)
+        return f()
+    finally:
+        os.close(fd)
+
+
+# The stop count. A stop, a pause of a live stream, a scene that stops the stage and a new listen key each count
+# one up. A play notes the count when the command starts and loads its address only if it still stands: a play
+# that was still looking up its stream (DI.FM's list, a SoundCloud page) when the user stopped never starts
+# afterwards, and one that looked up an address with the old key never plays it.
+_gen0 = None
+
+
+def readGen():
+    try:
+        return int(read_text(pjoin(RUNTIME, "stage-gen")).strip())
+    except Exception:
+        return 0
+
+
+def stageGen():
+    global _gen0
+    if _gen0 is None:
+        _gen0 = readGen()
+    return _gen0
+
+
+def bumpGen():
+    global _gen0
+    stageGen()
+    g = readGen() + 1
+    writeRuntime("stage-gen", f"{g}\n")
+    _gen0 = g  # this command's own stop does not cancel what it plays next
+
+
+# A DI.FM stream that plays carries the old key in its address, and maskKey masks only the key that is stored. So
+# replacing or removing the key, once the new one is kept, ends that stream and any DI.FM play still on its way;
+# playing the channel again uses the new key.
+def stopDiStream():
+    def mark():
+        bumpGen()
+        if gp(loadNow(), "kind") == "di" and stageRunning() and mpvGet(["idle-active"])["idle-active"] is False:
+            _halt(False)
+            mpvCmd(["stop"])
+    withNowLock(mark)
+
+
+def _halt(paused):
+    now = loadNow()
+    if truthy(now) and isinstance(now, dict):
+        saveNow(dict(now, halt=True, paused=paused))
+
+
+# Marks what plays as stopped by the user, before mpv is told, and counts the stop: a play that is still waiting
+# for its stream reads the mark and reports a stop, not a failure, the row does not call a stopped stream ended,
+# and a play that has not loaded yet does not load.
+def haltNow(paused=False, stop=True):
+    def mark():
+        bumpGen()
+        _halt(paused)
+        # mpv is stopped under the lock too: a play that starts after the count went up cannot load in between
+        # and then be stopped by this older command.
+        if stop:
+            mpvCmd(["stop"])
+    try:
+        withNowLock(mark)
+    except Fail:
+        # A stop is never lost to a busy lock: the sound stops, the mark may be missing.
+        if stop:
+            mpvCmd(["stop"])
+        else:
+            raise
 AA_API = (ENV.get("BALLROOM_AUDIOADDICT_API") if BENCH else None) or "https://api.audioaddict.com/v1"
 # The networks play here only with a premium listen key: their free playlists point at servers that do not
 # resolve, and a third-party player gets an announcement stream instead of music (measured).
@@ -3176,6 +3360,16 @@ AA_NETWORKS = {
     "jazzradio": {"name": "JazzRadio", "host": "listen.jazzradio.com"}, "classicalradio": {"name": "ClassicalRadio", "host": "listen.classicalradio.com"},
     "rockradio": {"name": "RockRadio", "host": "listen.rockradio.com"}, "zenradio": {"name": "ZenRadio", "host": "listen.zenradio.com"},
 }
+
+
+# An address on a server of the AudioAddict network. Its streams carry a listen key, possibly an old one that
+# maskKey no longer knows, so such an address is only ever played as a channel (ballroom di play).
+AA_DOMAINS = ("di.fm", "radiotunes.com", "jazzradio.com", "classicalradio.com", "rockradio.com", "zenradio.com", "audioaddict.com")
+
+
+def aaHost(url):
+    h = (gp(_url(url), "hostname") or "").rstrip(".")
+    return any(h == d or h.endswith("." + d) for d in AA_DOMAINS)
 
 
 # The bench serves the API and the playlists itself: {network} in the template is the network's key.
@@ -3631,7 +3825,7 @@ def stageState():
     m = None
     if available:
         try:
-            m = mpvGet(["idle-active", "core-idle", "pause", "path", "media-title", "metadata/by-key/icy-title", "metadata/by-key/icy-name", "duration", "time-pos", "playlist-count", "paused-for-cache"])
+            m = mpvGet(["idle-active", "core-idle", "pause", "path", "media-title", "metadata/by-key/icy-title", "metadata/by-key/icy-name", "duration", "time-pos", "playlist-count", "paused-for-cache", "demuxer-cache-duration"])
         except Exception:
             m = None
     running = m is not None
@@ -3641,19 +3835,28 @@ def stageState():
     ours = bool(truthy(now) and path and strict_eq(gp(now, "urlHash"), bun_hash(path)))
     # A live stream that Ballroom stopped for a pause, ready to be tuned in again.
     resting = bool(truthy(now) and truthy(gp(now, "paused")) and running and not loaded)
+    # A live stream that opened and ended without being stopped: the station stayed gone past the reconnects, or
+    # mpv was restarted. Ballroom cannot tell whether the station or the network failed, so it says only that it
+    # ended. A track that ends is simply done, and what never opened did not end (play said it failed).
+    ended = bool(truthy(now) and running and not loaded and not resting and not truthy(gp(now, "halt"))
+                 and gp(now, "opened") is True and gp(now, "live") is True)
+    held = resting or ended
     if not available:
         state = "missing"
     elif not running:
         state = "off"
     elif loaded:
-        state = "paused" if m["pause"] is True else "loading" if m["core-idle"] is True else "playing"
+        # paused-for-cache comes before core-idle, which it implies: collecting the lead, or waiting for data
+        # after a drop, is buffering, not tuning in.
+        state = ("paused" if m["pause"] is True else "buffering" if m["paused-for-cache"] is True
+                 else "loading" if m["core-idle"] is True else "playing")
     else:
-        state = "paused" if resting else "stopped"
-    kind = (_own(now, "kind") if ours else kindOfPath(path)) if loaded else _own(now, "kind") if resting else None
+        state = "paused" if resting else "ended" if ended else "stopped"
+    kind = (_own(now, "kind") if ours else kindOfPath(path)) if loaded else _own(now, "kind") if held else None
     title = ((_str_or_empty(gp(now, "title")) if ours else _str_or_empty(m["media-title"])) if loaded
-             else _str_or_empty(gp(now, "title")) if resting else "")
+             else _str_or_empty(gp(now, "title")) if held else "")
     icy = js_trim(m["metadata/by-key/icy-title"]) if loaded and isinstance(m["metadata/by-key/icy-title"], str) else ""
-    subtitle = icy or (_str_or_empty(gp(now, "subtitle")) if (ours or resting) else "")
+    subtitle = icy or (_str_or_empty(gp(now, "subtitle")) if (ours or held) else "")
     if not icy and (ours or resting) and gp(now, "kind") == "di":
         try:
             np = jparse(read_text(pjoin(RUNTIME, "stage-di-now.json")))
@@ -3661,9 +3864,17 @@ def stageState():
                 subtitle = np["text"]
         except Exception:
             pass  # not fetched yet
-    # A live stream: a station, or anything with ICY headers, or something that plays and has no length. While a
-    # file is still loading its length is simply unknown, and that is not live.
-    live = kind == "radio" or kind == "di" or (loaded and (isinstance(m["metadata/by-key/icy-name"], str) or (m["core-idle"] is False and m["duration"] is None)))
+    # A live stream: a station, or what play found live when it opened. Otherwise what mpv says: ICY headers, or
+    # playing without a length. What Ballroom opens and has not opened yet may be live, so a pause stops it (a
+    # paused mpv would keep collecting it); once play decided, its decision holds, also for a file that buffers.
+    decided = gp(now, "live") if (ours or held) and isinstance(gp(now, "live"), bool) else None
+    if kind in ("radio", "di") or ended:
+        live = True
+    elif decided is not None:
+        live = decided
+    else:
+        live = ((loaded and (isinstance(m["metadata/by-key/icy-name"], str) or (m["core-idle"] is False and m["duration"] is None)))
+                or (ours and kind != "soundcloud" and state in ("loading", "buffering")))
     results = None
     try:
         results = jparse(read_text(pjoin(RUNTIME, "stage-results.json")))
@@ -3678,18 +3889,22 @@ def stageState():
                 "subtitle": cut(maskKey(clean(_str_or_empty(gp(i, "subtitle")))), 160), "set": gp(i, "set") is True}
 
     q = gp(now, "queue")
-    queue = q if (ours or resting) and truthy(q) and isinstance(gp(q, "ids"), list) else None
+    queue = q if (ours or held) and truthy(q) and isinstance(gp(q, "ids"), list) else None
     items = gp(results, "items")
     return {
         "available": available, "running": running, "state": state, "kind": kind, "live": bool(live), "ours": ours,
         "title": cut(maskKey(clean(title)), 160), "subtitle": cut(maskKey(clean(subtitle)), 160),
         # What played last, for the row at the top while nothing is loaded: play resumes it.
-        "lastTitle": cut(maskKey(clean(S(gp(now, "title")))), 160) if not loaded and not resting and truthy(gp(now, "title")) else "",
+        "lastTitle": cut(maskKey(clean(S(gp(now, "title")))), 160) if not loaded and not held and truthy(gp(now, "title")) else "",
         "queue": {"length": len(queue["ids"]), "pos": queue.get("pos", UNDEF)} if queue is not None else None,
         "position": js_round(m["time-pos"]) if loaded and is_num(m["time-pos"]) else None,
         "duration": js_round(m["duration"]) if loaded and not live and is_num(m["duration"]) else None,
         "playlist": js_number(nn(m["playlist-count"], 0)) if loaded else 0,
         "buffering": bool(loaded and m["paused-for-cache"] is True),
+        # Seconds of sound in mpv's buffer: the lead that is left. stalled: the buffer ran dry after the stream had
+        # played, a drop longer than the lead (or no lead at all).
+        "lead": js_round(m["demuxer-cache-duration"] * 10) / 10 if loaded and is_num(m["demuxer-cache-duration"]) else None,
+        "stalled": bool(loaded and m["paused-for-cache"] is True and is_num(m["time-pos"]) and m["time-pos"] > 0.5),
         "favorites": [show(i) for i in store["favorites"]], "recent": [show(i) for i in store["recent"][:8]],
         "results": {"kind": _own(results, "kind"), "query": maskKey(clean(_str_or_empty(gp(results, "query")))),
                     "items": [show(i) for i in (items if isinstance(items, list) else [])], "complete": gp(results, "complete") is not False}
@@ -4097,11 +4312,13 @@ def rememberNow(item):
 
 
 def _strip_now(n):
-    return {k: v for k, v in n.items() if k not in ("urlHash", "paused")}
+    return {k: v for k, v in n.items() if k not in ("urlHash", "paused", "halt", "live", "opened")}
 
 
-# Loads the address over the socket and reports what mpv does with it, up to 15 s: playing, replaced by
-# another address meanwhile, or failed. Only what played gets into the recent list.
+# Loads the address over the socket and reports what mpv does with it, up to 15 s: playing, buffering (the stream
+# is open and its data arrives, mpv collects the lead before it starts), replaced by another address meanwhile,
+# stopped by the user meanwhile, or failed. It does not wait for the lead: the panel, next and scenes stay as quick
+# as the stream opens. What opened gets into the recent list.
 def stagePlay(item, queue=None):
     ensureStage()
     url = nn(item.get("url"), "")
@@ -4112,17 +4329,13 @@ def stagePlay(item, queue=None):
     # An address that carries the listen key is only ever the one DI.FM hands out for a channel; anything else
     # with the key in it would end up in the lists and in every answer.
     key = listenKey()
-    if item.get("kind") != "di" and key and key in url:
-        raise Fail("that address carries the listen key; play the channel with ballroom di play", EXIT.usage)
+    if item.get("kind") != "di" and ((key and key in url) or aaHost(url)):
+        raise Fail("that address belongs to DI.FM or a sister station and may carry a listen key; play the channel with ballroom di play", EXIT.usage)
     if item.get("kind") == "soundcloud":
         url = resolveSoundCloud(soundcloudHttps(url))
-    # The title mpv shows, in the graph too: the item's name, never the address.
-    options = {"force-media-title": cut(clean(S(item.get("title", UNDEF))), 120) or "Stage"}
-    # pause is a global switch in mpv and would carry over from a paused track to the next address.
-    a = mpvIpc([["set_property", "pause", False], ["loadfile", url, "replace", -1, options]], 5000)[1]
-    if gp(a, "error") != "success":
-        raise Fail(f'mpv did not take the address: {cut(maskKey(clean(S(nn(gp(a, "error"), "no answer")))), 120)}')
-    entry = js_number(nn(gp(a, "data", "playlist_entry_id"), 0))
+    # The title mpv shows, in the graph too: the item's name, never the address. It holds across a reconnect,
+    # which happens inside the same file.
+    options = stageOptions(item, item.get("kind") == "soundcloud" or ensureGuard())
     # What is remembered: the channel for DI.FM (never the address with the key), the page for SoundCloud (the
     # direct address expires), the address itself otherwise.
     stored = dict(item)
@@ -4137,22 +4350,88 @@ def stagePlay(item, queue=None):
         now["queue"] = queue
     else:
         now.pop("queue", None)
-    saveNow(now)
+
+    # The options are this file's only. pause is a global switch in mpv and would carry over from a paused track
+    # to the next address. Under the lock, and only if nobody stopped the stage since this command started: the
+    # mark is written before mpv loads, so a stop right after it finds it.
+    def load():
+        if readGen() != stageGen():
+            return "stopped"
+        prev = loadNow()
+        saveNow(now)
+        try:
+            a = mpvIpc([["set_property", "pause", False], ["loadfile", url, "replace", -1, options]], 3000)[-1]
+        except BaseException:
+            a = None
+        if gp(a, "error") != "success":
+            if truthy(prev):
+                saveNow(prev)
+            else:
+                rm_force(NOW_FILE)
+        return a
+    a = withNowLock(load)
+    if a == "stopped":
+        return {"state": "stopped"}
+    if gp(a, "error") != "success":
+        raise Fail(f'mpv did not take the address: {cut(maskKey(clean(S(nn(gp(a, "error"), "no answer")))), 120)}')
+    entry = js_number(nn(gp(a, "data", "playlist_entry_id"), 0))
     state = "loading"
+    followed = False
     until = now_ms() + 15000
     while now_ms() < until:
-        m = mpvGet(["idle-active", "core-idle", "playlist/0/id"])
+        m = mpvGet(["idle-active", "core-idle", "playlist/0/id", "paused-for-cache", "demuxer-cache-duration", "file-size", "metadata/by-key/icy-name", "playlist/0/filename"])
         if m["idle-active"] is True:
-            state = "failed"
+            # Stopped or paused by the user while the stream opened: they say so with the mark, before mpv stops.
+            n = loadNow()
+            state = "stopped" if truthy(gp(n, "halt")) and strict_eq(gp(n, "urlHash"), now["urlHash"]) else "failed"
             break
         if not (js_number(m["playlist/0/id"]) == entry):
+            # mpv replaced the address by another entry: a list it expanded (a .m3u or .pls address names its
+            # stream), or another play. The entries of a list get none of the file's options, so a list is followed
+            # once: its first stream is loaded again as an address of its own, with the options, and the mark
+            # moves to it, by which the row knows it as ours.
+            child = m["playlist/0/filename"]
+
+            def follow():
+                n = loadNow()
+                if (strict_eq(gp(n, "urlHash"), now["urlHash"]) and not truthy(gp(n, "halt")) and not followed
+                        and isinstance(child, str) and re.match(r"https?://", child) and not aaHost(child)
+                        and not (key and key in child)):
+                    h = bun_hash(child)
+                    saveNow(dict(n, urlHash=h))
+                    try:
+                        b = mpvIpc([["loadfile", child, "replace", -1, options]], 3000)[0]
+                    except BaseException:
+                        b = None
+                    if gp(b, "error") == "success":
+                        return h, js_number(nn(gp(b, "data", "playlist_entry_id"), 0))
+                    saveNow(n)
+                return None
+            r = withNowLock(follow)
+            if r is not None:
+                now["urlHash"], entry = r
+                followed = True
+                continue
             state = "replaced"
             break
-        if m["core-idle"] is False:
-            state = "playing"
+        opened = m["core-idle"] is False or (m["paused-for-cache"] is True and is_num(m["demuxer-cache-duration"]) and m["demuxer-cache-duration"] > 0)
+        if opened:
+            state = "playing" if m["core-idle"] is False else "buffering"
+            # Decided once, here, and kept: whether this is a live stream, and that it opened. A station is live;
+            # a plain address is live when it announces a station or has no size (mpv estimates a length even for
+            # a live stream, so the length says nothing). The row keeps knowing both while the stream buffers or
+            # after it ended, when mpv cannot tell; only what opened can end.
+            kind = item.get("kind")
+            live = kind in ("radio", "di") or (kind == "url" and (isinstance(m["metadata/by-key/icy-name"], str) or not is_num(m["file-size"])))
+
+            def mark():
+                n = loadNow()
+                if strict_eq(gp(n, "urlHash"), now["urlHash"]):
+                    saveNow(dict(n, opened=True, live=bool(live)))
+            withNowLock(mark)
             break
         sleep_ms(150)
-    if state == "playing":
+    if state in ("playing", "buffering"):
         remember(stored)
     if state == "failed":
         raise Fail(f'{S(item.get("title", UNDEF))}: the stream could not be played (no answer from the server, or not a sound stream)')
@@ -4183,10 +4462,10 @@ def stageNowItem():
         return None
     if st["ours"] and truthy(now):
         return _strip_now(now)
-    # A live stream Ballroom stopped for a pause.
-    if st["state"] == "paused" and truthy(now) and truthy(gp(now, "paused")):
+    # A live stream Ballroom stopped for a pause, or one that ended by itself.
+    if (st["state"] == "ended" or (st["state"] == "paused" and truthy(gp(now, "paused")))) and truthy(now):
         return _strip_now(now)
-    if st["state"] in ("playing", "loading", "paused"):
+    if st["state"] in ("playing", "loading", "buffering", "paused"):
         m = mpvGet(["path"])
         path = m["path"] if isinstance(m["path"], str) else ""
         if not path:
@@ -4375,13 +4654,14 @@ def stagePause():
     st = stageState()
     if not st["running"]:
         return stageOut({}, "nothing plays: the stage is off")
-    if st["state"] in ("playing", "loading"):
+    if st["state"] in ("playing", "loading", "buffering"):
         if st["live"]:
-            mpvCmd(["stop"])
-            now = loadNow()
-            if truthy(now) and st["ours"]:
-                saveNow(dict(now, paused=True))
+            # The mark also when the stream is not ours by its address (a list's next entry), so a pause is
+            # never shown as a stream that ended; ready to tune in again only when it is ours.
+            haltNow(paused=st["ours"])
         else:
+            # A pause counts as a stop too: a play still on its way does not start behind it.
+            withNowLock(bumpGen)
             mpvCmd(["set_property", "pause", True])
         sleep_ms(200)
     return stageOut({}, f'pause: {stageState()["state"]}')
@@ -4417,6 +4697,7 @@ def verbStage(verb, args):
             ensureStage()
             return stageOut({}, "the stage is running")
         if sub == "quit":
+            haltNow(stop=False)
             run(["systemctl", "--user", "stop", STAGE_UNIT], 8000)
             until = now_ms() + 3000
             while now_ms() < until and stageRunning():
@@ -4476,14 +4757,13 @@ def verbStage(verb, args):
         return stagePause()
     if verb == "toggle":
         st = stageState()
-        return stagePause() if st["state"] in ("playing", "loading") else stageResume()
+        return stagePause() if st["state"] in ("playing", "loading", "buffering") else stageResume()
     if verb == "stop":
         if not stageRunning():
+            # A play that is still starting the stage does not start playing behind this stop.
+            withNowLock(bumpGen)
             return stageOut({}, "nothing plays: the stage is off")
-        mpvCmd(["stop"])
-        now = loadNow()
-        if truthy(now) and truthy(gp(now, "paused")):
-            saveNow(dict(now, paused=False))
+        haltNow()
         sleep_ms(200)
         return stageOut({}, f'stop: {stageState()["state"]}')
     if verb in ("next", "prev"):
@@ -4494,10 +4774,18 @@ def verbStage(verb, args):
         m = mpvGet(["playlist-count"])
         if js_number(nn(m["playlist-count"], 0)) > 1:
             moved = True
+            ours = stageState()["ours"]
             try:
                 mpvCmd(["playlist-next" if verb == "next" else "playlist-prev"])
             except Exception:
                 moved = False
+            # The entries of a list Ballroom played are still Ballroom's: the mark moves to the one that plays now,
+            # which opens anew.
+            if moved and ours:
+                p = mpvGet(["playlist-pos"])["playlist-pos"]
+                f = mpvGet([f"playlist/{int(p)}/filename"])[f"playlist/{int(p)}/filename"] if is_num(p) and p >= 0 else None
+                if isinstance(f, str) and re.match(r"https?://", f) and not aaHost(f):
+                    withNowLock(lambda: saveNow(dict(loadNow(), urlHash=bun_hash(f), opened=False)) if isinstance(loadNow(), dict) else None)
             sleep_ms(200)
             return stageOut({"moved": moved}, f'{verb}: {stageState()["state"]}' if moved else _nothing_more(step))
         now = loadNow()
@@ -4525,7 +4813,7 @@ def verbStage(verb, args):
         if not re.fullmatch(r"[+-]?[0-9]+", what):
             raise Fail("usage: ballroom seek SECONDS | +N | -N", EXIT.usage)
         st = stageState()
-        if not st["running"] or st["state"] not in ("playing", "paused", "loading"):
+        if not st["running"] or st["state"] not in ("playing", "paused", "loading", "buffering"):
             return stageOut({}, "nothing plays")
         if st["live"]:
             raise Fail("a live stream has no position to seek to", EXIT.usage)
@@ -4548,6 +4836,7 @@ def verbStage(verb, args):
             if v == "-":
                 withLock(lambda: saveJson("audioaddict.json", {"schemaVersion": 1, "listenKey": ""}))
                 _key_cache = UNDEF
+                stopDiStream()
                 return Out({"ok": True, "diKey": False}, "listen key removed")
             if v != "set":
                 raise Fail("the key is not taken as an argument (it would land in the shell history and in the process list): ballroom di key set, then type or pipe it", EXIT.usage)
@@ -4555,6 +4844,7 @@ def verbStage(verb, args):
             if not k:
                 raise Fail("no key given", EXIT.usage)
             diKeySet(k)
+            stopDiStream()
             return Out({"ok": True, "diKey": True}, "listen key accepted by DI.FM, and kept (not shown)")
         if verb == "di" and sub in ("channels", "list"):
             nets = [rest[0]] if rest and rest[0] else list(AA_NETWORKS)
@@ -4880,12 +5170,9 @@ def sceneApply(name):
                 skipped.append(f'stage: {S(gp(stage, "title"))}: {fail_text(e, "failed")}')
     elif stageRunning():
         st = stageState()
-        if st["state"] in ("playing", "loading", "paused"):
+        if st["state"] in ("playing", "loading", "buffering", "paused", "ended"):
             try:
-                mpvCmd(["stop"])
-                now = loadNow()
-                if truthy(gp(now, "paused")):
-                    saveNow(dict(now, paused=False))
+                haltNow()
                 applied.append("stage: stopped")
             except Exception:
                 skipped.append("stage: could not stop")
@@ -5215,6 +5502,8 @@ WIDGET_SETTINGS = [
     {"key": "sections", "label": "Sections and their order", "type": "string", "def": "", "len": 200},
     {"key": "soundcloudUser", "label": "SoundCloud name", "type": "string", "def": ""},
     {"key": "soundcloudCookies", "label": "SoundCloud browser cookies", "type": "string", "def": "", "len": 240},
+    # Seconds of a live stream mpv collects before it plays, so that a dropped connection passes without a gap.
+    {"key": "stageLead", "label": "Lead for live streams (seconds)", "type": "integer", "def": 0, "min": 0, "max": STAGE_LEAD_MAX},
     {"key": "spectrumBars", "label": "Bars in the spectrum", "type": "integer", "def": 8, "min": 4, "max": 24},
     {"key": "spectrumColor", "label": "Colour of the bars", "type": "enum", "def": "Mono", "options": ["Mono", "Accent", "Rainbow"]},
     {"key": "refreshIntervalSec", "label": "Status interval (seconds)", "type": "integer", "def": 5, "min": 2, "max": 60},
@@ -5472,6 +5761,8 @@ def main():
             say_out(S(o["text"]))
         if osdWanted and o.get("osd"):
             showOsd(o["osd"])
+    # The stop count as the command starts, before any lookup that takes time (see bumpGen).
+    stageGen()
     try:
         if verb is None or verb == "status":
             say(verbStatus())

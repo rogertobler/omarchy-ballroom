@@ -1785,7 +1785,7 @@ Panel {
 
                 // A preset of one's own: keep what the curve is now under a name, or drop the one in use. Only
                 // one's own can be dropped; the ones that come with Ballroom stay.
-                TextField {
+                PasteField {
                   id: presetNameField
                   width: parent.width - Style.space(12)
                   foreground: root.fg
@@ -1807,7 +1807,7 @@ Panel {
                     onClicked: if (root.snd) svc.removePreset(root.snd.preset) }
                 }
                 // AutoEQ publishes a file for most headphones; the terminal takes a path, and so does this.
-                TextField {
+                PasteField {
                   id: importField
                   width: parent.width - Style.space(12)
                   foreground: root.fg
@@ -1938,6 +1938,19 @@ Panel {
                     }
                   }
 
+                  // A live stream ran dry after it had played and no lead is set: the setting that would bridge it.
+                  Text {
+                    readonly property string hint: Model.stageLeadHint(root.stg, root.settings ? root.settings.stageLead : 0)
+                    visible: hint !== ""
+                    width: parent.width
+                    textFormat: Text.PlainText
+                    text: hint
+                    color: root.dim
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    wrapMode: Text.WordWrap
+                  }
+
                   Repeater {
                     model: root.streams
                     StreamRow {
@@ -2052,7 +2065,7 @@ Panel {
                         }
                       }
                     }
-                    TextField {
+                    PasteField {
                       id: stageSearchField
                       onActiveFocusChanged: root.noteEditing(activeFocus)
                       onTextChanged: root.searchText = text
@@ -2171,7 +2184,7 @@ Panel {
                         }
                       }
 
-                      TextField {
+                      PasteField {
                         id: soundcloudNameField
                         onActiveFocusChanged: root.noteEditing(activeFocus)
                         visible: !scSetup.asking && !scSetup.choosing && !scSetup.waiting
@@ -2198,7 +2211,7 @@ Panel {
                         leftPadding: Style.space(6)
                         rightPadding: Style.space(6)
                       }
-                      TextField {
+                      PasteField {
                         id: diKeyField
                         onActiveFocusChanged: root.noteEditing(activeFocus)
                         width: parent.width
@@ -2364,6 +2377,38 @@ Panel {
                     && svc.soundcloudUser === "" && Model.browserName(svc.soundcloudCookies) !== "" && !root.accountAsked
                   Timer { interval: 300; running: parent.wantsAccount; onTriggered: { root.accountAsked = true; svc.findAccount() } }
                 }
+    }
+  }
+  // Every text field of the panel is this one. A paste never goes through Qt's own, which reads the selection
+  // inside the shell with no deadline and no limit: Ctrl+V, Ctrl+Shift+V, Shift+Insert and the paste key, and the
+  // middle button for the primary selection, ask svc.paste, which reads it in a process of its own and hands it
+  // back to takePaste. The menu on the right button is taken away, because its Paste would be Qt's own. The paste
+  // is inserted in place, so Ctrl+Z takes it back.
+  component PasteField: TextField {
+    id: pasteField
+    ContextMenu.menu: null
+    function takePaste(pasted) {
+      var a = Math.min(pasteField.selectionStart, pasteField.selectionEnd), b = Math.max(pasteField.selectionStart, pasteField.selectionEnd)
+      var r = Model.pasteInto(pasteField.text, a, b, pasted, Model.FIELD_LIMIT)
+      if (r.inserted === "") return
+      if (b > a) pasteField.remove(a, b)
+      pasteField.insert(a, r.inserted)
+      pasteField.cursorPosition = r.cursor
+    }
+    Keys.onPressed: function (event) {
+      var ctrl = (event.modifiers & Qt.ControlModifier) !== 0, shift = (event.modifiers & Qt.ShiftModifier) !== 0
+      if (event.matches(StandardKey.Paste) || event.key === Qt.Key_Paste || (ctrl && event.key === Qt.Key_V)
+          || (shift && event.key === Qt.Key_Insert)) {
+        event.accepted = true
+        svc.paste(pasteField, false)
+      }
+    }
+    // A paste that is still on its way when the focus goes elsewhere is dropped, not put in at a later cursor.
+    Connections { target: pasteField; function onActiveFocusChanged() { if (!pasteField.activeFocus) svc.cancelPaste(pasteField) } }
+    MouseArea {
+      anchors.fill: parent
+      acceptedButtons: Qt.MiddleButton
+      onClicked: { pasteField.forceActiveFocus(); svc.paste(pasteField, true) }
     }
   }
   // The devices under a master level, set in from the left edge. Rows only while the section is open; the cursor
@@ -2625,7 +2670,7 @@ Panel {
             }
           }
         }
-        TextField {
+        PasteField {
           id: diSettingsKey
           width: parent.width - Style.space(16)
           x: Style.space(8)
@@ -2782,10 +2827,13 @@ Panel {
         hasCursor: srow3.hasCursor
         onModified: function (v) { if (v !== Number(srow3.current)) svc.applySetting(srow3.key, v) }
         Connections { target: number.field; function onActiveFocusChanged() { root.noteEditing(number.field.activeFocus) } }
+        // The shell's number field types into a plain TextInput with Qt's own paste. The numbers here have small
+        // ranges, so the field is not typed into: the arrows and the keys step it, and nothing is pasted.
+        Binding { target: number.field; property: "editable"; value: false }
       }
       // Text takes a field of its own, saved when the field is left or Enter is pressed. What comes back from
       // the shell replaces it, unless it is being typed in right now.
-      TextField {
+      PasteField {
         id: textEdit
         visible: srow3.kind === "string" && !srow3.fromBrowsers && !srow3.fromSections
         width: parent.width
@@ -3233,7 +3281,7 @@ Panel {
       anchors.rightMargin: Style.space(8)
       spacing: Style.space(6)
 
-      TextField {
+      PasteField {
         id: aliasField
         width: parent.width
         foreground: root.fg
@@ -3629,7 +3677,8 @@ Panel {
               id: subLine
               textFormat: Text.PlainText
               text: !srow.isStage ? Model.streamLine(root.info, srow.stream)
-                : srow.loaded ? ((root.stg.ours === false ? "not started here · " : "") + String(root.stg.subtitle))
+                : srow.loaded ? (root.stg.state === "ended" ? "stream ended · play tunes in again"
+                  : ((root.stg.ours === false && Model.stagePlaying(root.stg) ? "not started here · " : "") + String(root.stg.subtitle)))
                 : (root.stg.lastTitle !== "" ? "played last · play brings it back" : "open the library below")
               color: root.dim
               font.family: root.fontFamily
