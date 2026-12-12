@@ -10,8 +10,9 @@ StartLimitBurst=4
 # idle without a window and takes every address over the socket in %t/ballroom, never as an argument.
 # --no-config: a user's mpv.conf must not change what the stage does. --ytdl=no: with it on, mpv hands every
 # address to yt-dlp first and a radio stream never plays; SoundCloud pages are resolved by `ballroom` instead.
+# --tls-verify=yes: certificates are checked, whatever the build's default.
 # mpv-mpris is not loaded: without a session bus it stalls mpv. The stream in the graph is named Ballroom.
 ExecStartPre=/usr/bin/mkdir -p -m 700 %t/ballroom
-ExecStart=/usr/bin/mpv --no-config --idle=yes --no-video --no-terminal --really-quiet --audio-client-name=Ballroom --input-ipc-server=%t/ballroom/mpv.sock --ytdl=no --cache=yes --demuxer-max-bytes=8MiB --network-timeout=15
+ExecStart=/usr/bin/mpv --no-config --idle=yes --no-video --no-terminal --really-quiet --audio-client-name=Ballroom --input-ipc-server=%t/ballroom/mpv.sock --ytdl=no --tls-verify=yes --cache=yes --demuxer-max-bytes=8MiB --network-timeout=15
 Restart=on-failure
 RestartSec=2

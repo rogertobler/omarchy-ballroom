@@ -52,7 +52,7 @@ import posixpath
 import functools
 import unicodedata
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 
 # ---------------------------------------------------------------- javascript values
@@ -483,6 +483,38 @@ def pjoin(*parts):
     if s.endswith("/") and n != "/":
         n += "/"
     return n
+
+
+# An AutoEQ file is a few hundred bytes. Only a regular file is read: its type is looked at before it is opened
+# (opening a device can do something by itself), it is opened without waiting and without becoming a terminal (a
+# FIFO or a device would otherwise hold the command), its type is checked again on what was opened, and never more
+# than IMPORT_MAX bytes of it are read.
+IMPORT_MAX = 64 * 1024
+
+
+def readImport(path):
+    try:
+        if not _stat.S_ISREG(os.stat(path).st_mode):
+            raise Fail(f"{path} is not a regular file", EXIT.usage)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+    except OSError:
+        raise Fail(f"cannot read {path}", EXIT.notFound)
+    try:
+        if not _stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Fail(f"{path} is not a regular file", EXIT.usage)
+        data = b""
+        while len(data) <= IMPORT_MAX:
+            chunk = os.read(fd, IMPORT_MAX + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+    except OSError:
+        raise Fail(f"cannot read {path}", EXIT.notFound)
+    finally:
+        os.close(fd)
+    if len(data) > IMPORT_MAX:
+        raise Fail(f"{path} is larger than {IMPORT_MAX // 1024} KiB; an AutoEQ ParametricEQ.txt is a few hundred bytes", EXIT.usage)
+    return data.decode("utf-8", errors="replace")
 
 
 def read_text(path):
@@ -933,8 +965,9 @@ def which(name):
 
 
 # ---------------------------------------------------------------- stored settings
-# Two small files, each with a schema version. A file that cannot be read is moved aside and replaced by
-# defaults, never silently overwritten: the user may want to see what was in it.
+# Small files, each with a schema version. A file that cannot be read means defaults; a command that holds the
+# settings lock moves it aside before it may write the file, never overwrites it silently: the user may want to
+# see what was in it. See loadJson.
 #
 # Routes are kept per setup: the sorted names of the outputs that are plugged in right now (see setupKey). An
 # application sent to the monitor while docked is not sent there at the kitchen table, where a rule for the
@@ -948,23 +981,95 @@ def isObject(v):
     return isinstance(v, dict)
 
 
-def loadJson(name, fallback, valid):
-    f = pjoin(CONFIG, name)
-    if not os.path.exists(f):
-        return _copy.deepcopy(fallback)
+def _fileId(st):
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def warnOnce(text):
+    if text not in warnings:
+        warnings.append(text)
+
+
+def _readJson(f):
+    """(stat of the file read, parsed value or None); stat is None when nothing could be opened. Opened without
+    waiting, and only a regular file is read: a FIFO in its place would otherwise hold every command."""
     try:
-        parsed = jparse(read_text(f))
+        fd = os.open(f, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+    except OSError:
+        return None, None
+    try:
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode):
+            return st, None
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace", newline="") as h:
+            fd = None
+            text = h.read()
+        return st, jparse(text)
     except Exception:
-        parsed = None
-    if isinstance(parsed, dict) and strict_eq(parsed.get("schemaVersion"), fallback["schemaVersion"]) and valid(parsed):
-        return parsed
+        return st, None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _readerWarning(name):
+    return f"{name} could not be read; defaults apply until a command that writes it moves it aside"
+
+
+# Only for a holder of the settings lock, whose caller may write the file next: the file goes aside whole (a link
+# as the link), or nothing is changed at all.
+def _moveAside(f, name, why):
     aside = pjoin(CONFIG, re.sub(r"\.json\Z", f".invalid.{now_ms()}.json", name, count=1))
     try:
         os.rename(f, aside)
+    except FileNotFoundError:
+        return
     except OSError:
-        pass  # reported below either way
-    warnings.append(f"{name} could not be read and was moved aside; defaults apply")
-    return _copy.deepcopy(fallback)
+        raise Fail(f"{name} {why} and could not be moved aside; Ballroom changes nothing so as not to lose it")
+    reader = _readerWarning(name)
+    warnings[:] = [w for w in warnings if w != reader]
+    warnOnce(f"{name} {why} and was moved aside as {os.path.basename(aside)}; defaults apply")
+
+
+# A file that does not read as valid is moved aside only by a holder of the settings lock, and only if it is still
+# the file that was read; if it was replaced meanwhile, the holder reads it again, and if it changes once more the
+# command stops without changing anything. Every Ballroom writer holds the lock, so among them nothing changes in
+# between. A reader without the lock leaves it where it is and works with the defaults for this one run; moving it
+# could take away the file a writer has just put right. What remains is a process outside Ballroom (an editor)
+# replacing the file in the instant between the check and the rename: then the replacement is the one moved aside,
+# kept whole under its new name, and the warning names it.
+def loadJson(name, fallback, valid):
+    f = pjoin(CONFIG, name)
+
+    def ok(v):
+        return isinstance(v, dict) and strict_eq(v.get("schemaVersion"), fallback["schemaVersion"]) and valid(v)
+    for attempt in (1, 2):
+        if not os.path.lexists(f):
+            return _copy.deepcopy(fallback)
+        st, parsed = _readJson(f)
+        if ok(parsed):
+            return parsed
+        if _lock_depth == 0:
+            warnOnce(_readerWarning(name))
+            return _copy.deepcopy(fallback)
+        _benchPause("BALLROOM_BENCH_LOAD_PAUSE" if attempt == 1 else "BALLROOM_BENCH_LOAD_PAUSE2")
+        if st is None:
+            # Not to be opened at all (no permission, a link that leads nowhere): what is there goes aside as it is.
+            _moveAside(f, name, "could not be opened")
+            return _copy.deepcopy(fallback)
+        try:
+            same = _fileId(os.stat(f)) == _fileId(st)
+        except FileNotFoundError:
+            if os.path.lexists(f):
+                _moveAside(f, name, "could not be opened")
+            return _copy.deepcopy(fallback)
+        except OSError:
+            same = False
+        if not same:
+            continue  # replaced since it was read: read what is there now
+        _moveAside(f, name, "could not be read")
+        return _copy.deepcopy(fallback)
+    raise Fail(f"{name} kept changing while Ballroom read it; nothing was changed. Try again", EXIT.failed)
 
 
 def saveJson(name, value):
@@ -2610,9 +2715,9 @@ def ensureUnit(name):
         os.close(fd)
 
 
-def _benchPause():
+def _benchPause(name="BALLROOM_BENCH_UNIT_PAUSE"):
     """Bench only: holds here until the bench lets go, so that a scenario can act in the gap."""
-    gate = ENV.get("BALLROOM_BENCH_UNIT_PAUSE") if BENCH else None
+    gate = ENV.get(name) if BENCH else None
     if not gate:
         return
     with open(gate + ".ready", "w"):
@@ -3063,10 +3168,7 @@ def eqNow(args):
         f = rest[0] if rest else None
         if not f:
             raise Fail("usage: ballroom eq import FILE [NAME]", EXIT.usage)
-        try:
-            text = read_text(f)
-        except OSError:
-            raise Fail(f"cannot read {f}", EXIT.notFound)
+        text = readImport(f)
         preset = parseAutoEq(text)
         base = " ".join(rest[1:]) or re.sub(r" ParametricEQ\Z", "", re.sub(r"\.txt\Z", "", f.split("/")[-1], flags=re.I), flags=re.I)
         name = cut(js_trim(clean(base)), 40)
@@ -3189,6 +3291,26 @@ STAGE_SOCK = pjoin(RUNTIME, "mpv.sock")
 STAGE_UA = f"ballroom/{VERSION} (Omarchy plugin)"
 STAGE_RECONNECT = "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=7"
 STAGE_NET_TIMEOUT = 7
+
+
+# Set on the player before every load, so that one started before an update holds them too. mpv 0.42 opens http
+# and https through libcurl by default, which reads none of stream-lavf-o: without curl-enabled off a stream no
+# longer reconnects (measured, s33). An older mpv without the option answers "property not found", which is no
+# fault; any other refusal is reported. Certificate checking that mpv does not take means nothing is loaded.
+def stagePlayer():
+    """Sets the player up before a load; raises when mpv does not take certificate checking."""
+    cmds = [["set_property", "tls-verify", True]]
+    if not (BENCH and ENV.get("BALLROOM_BENCH_KEEP_CURL") == "1"):
+        cmds.append(["set_property", "curl-enabled", False])
+    try:
+        answers = mpvIpc(cmds, 3000)
+    except BaseException:
+        answers = None
+    if gp(answers, 0, "error") != "success":
+        raise Fail("mpv did not take certificate checking; Ballroom loads nothing", EXIT.failed)
+    err = gp(answers, 1, "error")
+    if err not in (UNDEF, None, "success", "property not found"):
+        warnOnce(f"mpv did not switch off curl ({cut(clean(S(err)), 60)}); a stream may not reconnect after a dropped connection")
 STAGE_LEAD_MAX = 30
 
 
@@ -3251,7 +3373,11 @@ def ensureGuard():
 # mpv's own values of the options below, for a SoundCloud track after a station.
 # The options mpv gets with an address. A SoundCloud track is a file with a length and keeps mpv's own handling.
 def stageOptions(item, guarded=True):
-    options = {"force-media-title": cut(clean(S(item.get("title", UNDEF))), 120) or "Stage"}
+    # Certificates are checked for every https address, also by an mpv that was started before the unit said so:
+    # here for the file, and in stagePlay for the player as a whole (the entries of a list it expands get none of
+    # the file's options). Not in stream-lavf-o: with tls_verify there, ffmpeg refuses the whole set for http and
+    # the stream loses its reconnect (measured, s33). The per file stream-lavf-o replaces any the player holds.
+    options = {"force-media-title": cut(clean(S(item.get("title", UNDEF))), 120) or "Stage", "tls-verify": "yes"}
     if item.get("kind") == "soundcloud" or not guarded or (BENCH and ENV.get("BALLROOM_BENCH_NO_RECONNECT") == "1"):
         return options
     options["stream-lavf-o"] = STAGE_RECONNECT
@@ -3651,7 +3777,37 @@ def aaStreamUrl(network, channel, key=UNDEF):
     f = js_trim(m.group(1)) if m else None
     if not f or not re.match(r"https?://", f):
         raise Fail(f"{name} sent no stream for {S(channel)}")
+    # The key travels in the stream address, so the address must lead to this network's own servers. Their
+    # premium streams are plain http (measured on all six networks: prem1, prem2 and prem4 under the network's own
+    # domain answer at once, without a redirect; they refuse https on 443 and speak no TLS on 80), which is the
+    # vendor's documented path for external players. An https address in the playlist is played as it is.
+    if not aaStreamHost(f, network):
+        raise Fail(f"{name} named a stream outside its own servers for {S(channel)}; Ballroom does not send the listen key there")
     return f
+
+
+# A stream server of the network itself: its own domain or a host under it, never a sister network's. An address
+# with white space or a control character in it is none: Python's parser drops some of them, mpv does not. The
+# bench serves its streams from the host of its listen template.
+def aaStreamHost(url, network):
+    if not isinstance(url, str) or re.search(r"[\s\x00-\x1f\x7f-\x9f]", url):
+        return False
+    domain = re.sub(r"\Alisten\.", "", AA_NETWORKS[network]["host"])
+    h = (gp(_url(url), "hostname") or "").rstrip(".")
+    if h == domain or h.endswith("." + domain):
+        return True
+    if BENCH and ENV.get("BALLROOM_AUDIOADDICT_LISTEN"):
+        h = gp(_url(url), "hostname")
+        return bool(h) and h == gp(_url(ENV["BALLROOM_AUDIOADDICT_LISTEN"].replace("{network}", "x")), "hostname")
+    return False
+
+
+# Under the lock: an unreadable key file is moved aside (loadJson does that for a holder) before the new one is written.
+def saveKey(v):
+    global _key_cache
+    loadJson("audioaddict.json", {"schemaVersion": 1, "listenKey": ""}, lambda x: isinstance(x.get("listenKey"), str))
+    saveJson("audioaddict.json", {"schemaVersion": 1, "listenKey": v})
+    _key_cache = UNDEF
 
 
 # A key is checked with DI.FM first and written only then; a wrong one never touches the disk.
@@ -3661,7 +3817,7 @@ def diKeySet(v):
         raise Fail("a listen key is 8 to 64 letters and digits", EXIT.usage)
     first = gp(aaChannels("di"), 0, "key")
     aaStreamUrl("di", nn(first, "trance"), v)
-    withLock(lambda: saveJson("audioaddict.json", {"schemaVersion": 1, "listenKey": v}))
+    withLock(lambda: saveKey(v))
     _key_cache = UNDEF
 
 
@@ -4357,6 +4513,7 @@ def stagePlay(item, queue=None):
     def load():
         if readGen() != stageGen():
             return "stopped"
+        stagePlayer()
         prev = loadNow()
         saveNow(now)
         try:
@@ -4397,6 +4554,10 @@ def stagePlay(item, queue=None):
                 if (strict_eq(gp(n, "urlHash"), now["urlHash"]) and not truthy(gp(n, "halt")) and not followed
                         and isinstance(child, str) and re.match(r"https?://", child) and not aaHost(child)
                         and not (key and key in child)):
+                    try:
+                        stagePlayer()
+                    except Fail:
+                        return None
                     h = bun_hash(child)
                     saveNow(dict(n, urlHash=h))
                     try:
@@ -4434,7 +4595,8 @@ def stagePlay(item, queue=None):
     if state in ("playing", "buffering"):
         remember(stored)
     if state == "failed":
-        raise Fail(f'{S(item.get("title", UNDEF))}: the stream could not be played (no answer from the server, or not a sound stream)')
+        why = "no answer from the server, its certificate is not valid, or not a sound stream" if re.match(r"https://", S(url), re.I) else "no answer from the server, or not a sound stream"
+        raise Fail(f'{S(item.get("title", UNDEF))}: the stream could not be played ({why})')
     return {"state": state}
 
 
@@ -4834,7 +4996,7 @@ def verbStage(verb, args):
                 return Out({"ok": True, "diKey": bool(listenKey())},
                            "a listen key is set (not shown); ballroom di key set replaces it, and a single dash instead of a key removes it" if listenKey() else "no listen key; ballroom di key set")
             if v == "-":
-                withLock(lambda: saveJson("audioaddict.json", {"schemaVersion": 1, "listenKey": ""}))
+                withLock(lambda: saveKey(""))
                 _key_cache = UNDEF
                 stopDiStream()
                 return Out({"ok": True, "diKey": False}, "listen key removed")
@@ -5758,7 +5920,15 @@ def main():
             js["warnings"] = list(dict.fromkeys(list(nn(js.get("warnings"), [])) + warnings))
             say_out(jdump(js))
         else:
-            say_out(S(o["text"]))
+            text = S(o["text"])
+            say_out(text)
+            # A file moved aside, a device that did not follow: said in the terminal too, on stderr.
+            for w in dict.fromkeys(warnings):
+                if f"warning: {w}" not in text:
+                    try:
+                        sys.stderr.write(f"warning: {w}\n")
+                    except OSError:
+                        pass
         if osdWanted and o.get("osd"):
             showOsd(o["osd"])
     # The stop count as the command starts, before any lookup that takes time (see bumpGen).

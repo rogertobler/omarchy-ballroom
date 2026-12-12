@@ -7,6 +7,29 @@ The version in `manifest.json` is the single source of truth. The `VERSION` cons
 which `ballroom --version` prints, is kept equal to it. Every release is one commit on `main`, tagged `vX.Y.Z`.
 Between releases `main` stands still, because the Omarchy marketplace pins a listing to an exact commit.
 
+## [0.3.1] 2026-12-07
+
+### Fixed
+
+- Radio and DI.FM streams reconnect again after a dropped connection with `mpv` 0.42, which opens http through
+  libcurl by default and so ignored the reconnect settings. The stage now uses ffmpeg's network layer as before.
+  A listen key that is no longer valid now ends the stream after a few attempts, within about a minute.
+- A DI.FM stream address is accepted only on the network's own domain. A playlist that names another host, a
+  sister network's included, is refused, and the listen key in it is not sent there. DI.FM offers its premium streams to external
+  players over plain http only; the README says so.
+- The stage tells `mpv` to check the certificate of every https address, for the player as a whole and for each
+  stream, so it no longer depends on the default of the installed `mpv`; if `mpv` does not take it, nothing is
+  loaded. An https station whose certificate is not valid no longer plays, and the message says it may be the
+  certificate.
+- A settings file that cannot be read is moved aside only by a command that holds the settings lock, and only if
+  it is still the file that was read; if it was replaced meanwhile, the command reads it again, and if it keeps
+  changing, the command stops without writing. One that cannot be opened at all, or a link that leads nowhere, is
+  moved aside as it is, never overwritten. A reading command leaves it in place and uses the defaults for that
+  run, so it can no longer move away a file that another command has just put right. Setting or removing the
+  DI.FM key moves an unreadable key file aside first. In the terminal, such warnings now show on stderr.
+- `ballroom eq import` reads only a regular file of at most 64 KiB. A pipe or a device is refused before it is
+  read; before, `eq import /dev/stdin` and a process substitution were read.
+
 ## [0.3.0] 2026-12-04
 
 ### Added
@@ -139,6 +162,7 @@ The first release.
 - `install.sh` does not replace a command or unit of the same name that belongs to another program, and the
   uninstaller does not remove one.
 
+[0.3.1]: https://github.com/rogertobler/omarchy-ballroom/releases/tag/v0.3.1
 [0.3.0]: https://github.com/rogertobler/omarchy-ballroom/releases/tag/v0.3.0
 [0.2.0]: https://github.com/rogertobler/omarchy-ballroom/releases/tag/v0.2.0
 [0.1.2]: https://github.com/rogertobler/omarchy-ballroom/releases/tag/v0.1.2

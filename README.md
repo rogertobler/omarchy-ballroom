@@ -184,7 +184,8 @@ switches the preset with it.
 
 - Built in presets: Flat, Bass, Treble, Vocal, Loudness. Your own presets are saved under a name; changing a
   built in preset makes a copy called Custom.
-- `ballroom eq import FILE` takes an AutoEQ `ParametricEQ.txt` as a preset.
+- `ballroom eq import FILE` takes an AutoEQ `ParametricEQ.txt` as a preset: a regular file of at most 64 KiB, not a
+  pipe or a device.
 - Up to 16 peaking filters and 4 low and 4 high shelves per preset, each from 20 Hz to 20 kHz, plus and minus
   24 dB.
 - The preamp is automatic by default: the curve's highest point is taken off, so the sound never clips.
@@ -236,6 +237,11 @@ lands in the shell history and in the process list, which every local user can r
 first and kept only if it is accepted, in `~/.config/ballroom/audioaddict.json`, readable by you only. The panel
 hands it over the same way. It goes to `mpv` over its socket, never on a command line, and every text Ballroom
 prints has it masked.
+
+DI.FM serves its premium streams to external players over plain http only: the playlist comes over https, but the
+stream servers it names refuse https. The key is part of the stream address, so it travels unencrypted whenever a
+stream connects, as it does with any player outside DI.FM's own web player. Ballroom accepts only a stream address
+on the network's own domain and refuses a playlist that names any other host, a sister network's included.
 
 ## Scenes and diagnosis
 
@@ -294,8 +300,8 @@ In `~/.config/ballroom/`, every file readable by you only:
 | `scenes.json` | your scenes |
 | `audioaddict.json` | the DI.FM listen key |
 
-A file that cannot be read is moved aside as `NAME.invalid.<time>.json` and defaults apply, so you can still see
-what was in it.
+A file that cannot be read means defaults apply. The next command that writes that file moves it aside first, as
+`NAME.invalid.<time>.json`, so you can still see what was in it; a command that only reads leaves it in place.
 
 In `$XDG_RUNTIME_DIR/ballroom/`, gone at logout: `lock` (one writer at a time), `unit-lock` and `reload-<unit>`
 (putting the two units in place, and a reload still owed), `mpv.sock` (the stage),
@@ -312,6 +318,8 @@ SoundCloud list, the DI.FM title), and a
 - The microphone is never opened on the side. Input levels and the input spectrum run only while the panel is
   open, stop when it closes, and never read a muted input.
 - The DI.FM listen key never appears as a process argument, in a message, in a stream title or in the graph.
+- The stage (`mpv`) checks the certificate of every https address it plays. A DI.FM stream address is accepted
+  only on that network's own domain, over the plain http they offer (see [The DI.FM listen key](#the-difm-listen-key)).
 - To read your SoundCloud session, Ballroom opens the browser's cookie store read only and looks at the host
   column only, never at a cookie value. `yt-dlp` decrypts the session. To learn your profile name once
   (`ballroom sc whoami`), `yt-dlp` has to write the browser's whole cookie jar to a file: Ballroom creates that
